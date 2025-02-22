@@ -153,4 +153,5 @@ pub enum Reason {
 pub struct BuyAndReason {
     pub mint: Pubkey,
     pub reason: Reason,
+    pub price: f32,
 }

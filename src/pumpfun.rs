@@ -97,8 +97,6 @@ pub fn create_buy_transaction(
     jito_tip: f64,
     recent_block_hash: Hash,
 ) -> Transaction {
-    let start = timestamp();
-
     let owner = keypair.pubkey();
     let amount_out = (amount_in_sol as f32 / price / 1_000.0) as u64;
     let max_amount_in_sol = (amount_in_sol as f64 * (10000.0 + slippage_bps) / 10000.0) as u64;
@@ -146,11 +144,7 @@ pub fn create_buy_transaction(
         &[&keypair],
         recent_block_hash,
     );
-    let end = timestamp();
-    info!(
-        "构建一笔买入交易花费时间 {:?}",
-        (end - start) as f32 / 1000.0
-    );
+
     tx
 }
 
@@ -165,7 +159,6 @@ pub fn create_sell_transaction(
     jito_tip: f64,
     recent_block_hash: Hash,
 ) -> Result<Transaction> {
-    let start = timestamp();
     let owner = keypair.pubkey();
 
     let amount_out_sol = (amount_in_token as f32 * price * 1000.0) as u64;
@@ -217,10 +210,5 @@ pub fn create_sell_transaction(
         recent_block_hash,
     );
 
-    let end = timestamp();
-    info!(
-        "构建卖出一笔交易花费时间 {:?}",
-        (end - start) as f32 / 1000.0
-    );
     Ok(tx)
 }

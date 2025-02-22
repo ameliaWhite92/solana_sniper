@@ -5,7 +5,8 @@ use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient};
 use yellowstone_grpc_proto::{
     geyser::{
         CommitmentLevel, SubscribeRequest, SubscribeRequestFilterAccounts,
-        SubscribeRequestFilterBlocks, SubscribeRequestFilterTransactions, SubscribeUpdate,
+        SubscribeRequestFilterBlocks, SubscribeRequestFilterBlocksMeta,
+        SubscribeRequestFilterTransactions, SubscribeUpdate,
     },
     tonic::Status,
 };
@@ -15,6 +16,8 @@ type TransactionsFilterMap = HashMap<String, SubscribeRequestFilterTransactions>
 type BlocksFilterMap = HashMap<String, SubscribeRequestFilterBlocks>;
 /// grpc需要的账户过滤map
 type AccountFilterMap = HashMap<String, SubscribeRequestFilterAccounts>;
+/// blockhash
+type BlockMetaFilterMap = HashMap<String, SubscribeRequestFilterBlocksMeta>;
 /// grpc结构体，参数仅有url
 pub struct GrpcClient {
     endpoint: String,
@@ -96,9 +99,12 @@ impl GrpcClient {
             },
         );
 
+        let mut metas: BlockMetaFilterMap = HashMap::new();
+        metas.insert("client".to_string(), SubscribeRequestFilterBlocksMeta {});
         // request
         let subscribe_request = SubscribeRequest {
             transactions,
+            blocks_meta: metas,
             commitment: Some(commitment.into()),
             ..Default::default()
         };

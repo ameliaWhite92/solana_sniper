@@ -1,11 +1,11 @@
 use r2d2::PooledConnection;
 use redis::{
     aio::MultiplexedConnection, AsyncCommands, Client, Commands, Connection, FromRedisValue,
-    RedisResult, RedisWrite, ToRedisArgs, Value,
+    PubSub, RedisResult, RedisWrite, ToRedisArgs, Value,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
-use solana_sdk::message::Message;
+use solana_sdk::{message::Message, pubkey::Pubkey};
 use std::{collections::HashMap, thread::sleep, time::Duration};
 use tracing::info;
 
@@ -14,17 +14,15 @@ use crate::constants::KEY_PREFIX;
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct TokenInfo {
     // 不变
-    pub bonding_curve: String,
-    pub dev: String,
+    pub bonding_curve: Pubkey,
+    pub dev: Pubkey,
     pub create_timestamp: u64,
 
     // 要变
     pub virtual_sol_reserves: u64,
     pub virtual_token_reserves: u64,
-    pub real_sol_reserves: u64,
-    pub real_token_reserves: u64,
     pub price: f32,
-    pub balances: HashMap<String, u64>,
+    pub balances: HashMap<Pubkey, u64>,
     pub market_cap: f64,
     pub total_volume_for_tx: u64,
 }

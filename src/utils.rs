@@ -24,6 +24,10 @@ pub fn cal_pumpfun_price(virtual_sol_reserves: u64, virtual_token_reserves: u64)
     (virtual_sol_reserves as f32 / 10f32.powi(9)) / (virtual_token_reserves as f32 / 10f32.powi(6))
 }
 
+pub fn cal_pumpfun_marketcap(virtual_sol_reserves: u64) -> u64 {
+    virtual_sol_reserves / (10u64.pow(9))
+}
+
 pub async fn have_tg_or_x(client: Client, mint: &str) -> Result<bool> {
     let response = client
         .get(format!(
@@ -47,7 +51,7 @@ pub async fn have_tg_or_x(client: Client, mint: &str) -> Result<bool> {
 }
 
 pub async fn send_txn_with_retry(
-    jito_sdk: Arc<JitoJsonRpcSDK>,
+    jito_sdk: &JitoJsonRpcSDK,
     txn: Transaction,
     max_retries: u8,
 ) -> Result<Signature> {
@@ -70,9 +74,11 @@ pub async fn send_txn_with_retry(
                 }
             },
             Err(e) => {
-                warn!("发送交易到jito失败，报错 {}，尝试第 {} 次", e, retries + 1);
+                retries += 1;
+                warn!("尝试第 {} 次发送交易到jito失败，报错 {}，", retries + 1, e);
             }
         }
+        tokio::time::sleep(Duration::from_secs(1)).await
     }
 
     Err(anyhow!("发送交易 {} 次到jito失败", max_retries))

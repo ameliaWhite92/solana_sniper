@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use new_bot::engine::Engine;
+use new_bot::engine2::Engine2;
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
 
@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Set the global default subscriber
     tracing::subscriber::set_global_default(subscriber).expect("Failed to set global subscriber");
-    let engine = Arc::new(Engine::new()?);
+    let engine = Engine2::new(100, 100).await.unwrap();
     engine.run().await.unwrap();
     Ok(())
 }
