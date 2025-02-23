@@ -33,6 +33,12 @@ pub static PRICE_INCREASE_BUY_UPPER: Lazy<f32> = Lazy::new(|| {
         .parse::<f32>()
         .unwrap_or(0.2)
 });
+pub static MARKET_CAP: Lazy<f32> = Lazy::new(|| {
+    env::var("MARKET_CAP")
+        .unwrap()
+        .parse::<f32>()
+        .unwrap_or(30.0)
+});
 
 // program相关
 pub const SYSTEM_PROGRAM_ID: Pubkey = pubkey!("11111111111111111111111111111111");

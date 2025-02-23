@@ -1,12 +1,14 @@
 use std::{
     collections::{HashMap, HashSet},
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
 
 use futures_util::StreamExt;
 use jito_sdk_rust::JitoJsonRpcSDK;
-use redis::{aio::MultiplexedConnection, AsyncCommands};
+use redis::aio::MultiplexedConnection;
+use reqwest::Client;
 use solana_client::nonblocking::rpc_client::RpcClient;
 use solana_sdk::{
     hash::Hash, pubkey::Pubkey, signature::Keypair, signer::Signer, timing::timestamp,
@@ -14,6 +16,7 @@ use solana_sdk::{
 use solana_transaction_status::{
     option_serializer::OptionSerializer, UiInnerInstructions, UiTransactionStatusMeta,
 };
+use spl_associated_token_account::get_associated_token_address;
 use tokio::{
     sync::{Mutex, RwLock},
     time::timeout,
@@ -22,7 +25,9 @@ use tracing::{error, info, warn};
 use yellowstone_grpc_proto::geyser::subscribe_update::UpdateOneof;
 
 use crate::{
-    cache::{get_block_hash_str, white_contains},
+    cache::{
+        add_token_info, black_contains, check_mk, get_block_hash_str, update_mk, white_contains,
+    },
     client::GrpcClient,
     config::UserConfig,
     constants::{
@@ -31,12 +36,32 @@ use crate::{
     },
     pumpfun::{create_buy_transaction, create_sell_transaction},
     types::{BuyAndReason, TargetEvent, TradeEvent},
-    utils::{cal_pumpfun_price, convert_to_encoded_tx, find_bonding_curve, send_txn_with_retry},
+    utils::{
+        cal_pumpfun_marketcap, cal_pumpfun_price, convert_to_encoded_tx, find_bonding_curve,
+        have_tg_or_x, send_txn_with_retry,
+    },
 };
 use anyhow::{anyhow, Context, Result};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    SNIPTER,
+    STRATEGY,
+}
+impl FromStr for Mode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "SNIPTER" => Ok(Mode::SNIPTER),
+            "STRATEGY" => Ok(Mode::STRATEGY),
+            _ => Err(anyhow!("错误的策略")),
+        }
+    }
+}
 pub struct Engine2 {
     pub rpc: Arc<RpcClient>,
+    pub http: reqwest::Client,
     pub jito_sdk: Arc<JitoJsonRpcSDK>,
     pub now_token: Arc<RwLock<Pubkey>>,
     pub buyed_list: Arc<Mutex<HashSet<Pubkey>>>,
@@ -52,10 +77,15 @@ pub struct Engine2 {
     pub usual_config: UserConfig,
     pub white_config: UserConfig,
     pub redis: MultiplexedConnection,
+    pub mode: Mode,
 }
 
 impl Engine2 {
-    pub async fn new(price_channel_size: usize, sig_channel_size: usize) -> Result<Self> {
+    pub async fn new(
+        price_channel_size: usize,
+        sig_channel_size: usize,
+        mode: Mode,
+    ) -> Result<Self> {
         let redis = redis::Client::open(REDIS_URL.to_string())?;
 
         let (price_tx, price_rx) = tokio::sync::mpsc::channel(price_channel_size);
@@ -72,6 +102,7 @@ impl Engine2 {
 
         Ok(Self {
             rpc: Arc::new(RpcClient::new(RPC.to_string())),
+            http: Client::new(),
             jito_sdk: Arc::new(JitoJsonRpcSDK::new(&JITO, None)),
             transaction_lock: Arc::new(Mutex::new(())),
             now_token: Arc::new(RwLock::new(Pubkey::new_unique())),
@@ -87,6 +118,7 @@ impl Engine2 {
             white_config: UserConfig::from_env_with_prefix("WHITE")?,
             usual_config: UserConfig::from_env_with_prefix("USUAL")?,
             redis: redis.get_multiplexed_async_connection().await?,
+            mode,
         })
     }
 
@@ -103,6 +135,7 @@ impl Engine2 {
             )
             .await?;
 
+        let mut block_times = 0;
         // 接收消息
         while let Some(Ok(sub)) = stream.next().await {
             if let Some(update) = sub.update_oneof {
@@ -177,12 +210,17 @@ impl Engine2 {
                     }
 
                     UpdateOneof::BlockMeta(meta) => {
+                        block_times += 1;
                         let mut conn = self.redis.clone();
                         redis::cmd("set")
                             .arg("blockhash")
                             .arg(&meta.blockhash)
                             .exec_async(&mut conn)
                             .await?;
+                        if block_times == 100 {
+                            check_mk(&mut conn).await?;
+                            block_times = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -209,6 +247,7 @@ impl Engine2 {
         inner_ixs: Vec<UiInnerInstructions>,
     ) -> Result<Option<BuyAndReason>> {
         let mut buy_and_reason: Option<BuyAndReason> = None;
+        let mut conn = self.redis.clone();
 
         let mut temp_price = HashMap::new();
         for inner in inner_ixs {
@@ -223,11 +262,13 @@ impl Engine2 {
                             let sol_reserves = buy.virtual_sol_reserves;
                             let token_reserves = buy.virtual_token_reserves;
                             let price = cal_pumpfun_price(sol_reserves, token_reserves);
-                            temp_price.insert(buy.mint, price);
+                            let market_cap = cal_pumpfun_marketcap(price);
+                            temp_price.insert(buy.mint, (price, market_cap));
 
-                            // 分析是否购买
                             let price_change_percent = (price - INIT_PRICE) / INIT_PRICE;
-                            if price_change_percent > *PRICE_INCREASE_BUY_LOWER
+                            // 价格波动&社交媒体
+                            if self.mode.eq(&Mode::STRATEGY)
+                                && price_change_percent > *PRICE_INCREASE_BUY_LOWER
                                 && price_change_percent < *PRICE_INCREASE_BUY_UPPER
                             {
                                 buy_and_reason = Some(BuyAndReason {
@@ -247,20 +288,42 @@ impl Engine2 {
                             let sol_reserves = sell.virtual_sol_reserves;
                             let token_reserves = sell.virtual_token_reserves;
                             let price = cal_pumpfun_price(sol_reserves, token_reserves);
-                            temp_price.insert(sell.mint, price);
+                            let market_cap = cal_pumpfun_marketcap(price);
+
+                            temp_price.insert(sell.mint, (price, market_cap));
                         }
 
                         TargetEvent::PumpfunCreate(create) => {
-                            let mut conn = self.redis.clone();
                             let mint = create.mint;
+                            // 默认是没有
                             if mint.to_string().ends_with("pump") {
-                                // 在白名单中触发购买
-                                if white_contains(&mut conn, create.user.to_string()).await? {
+                                let have_x_or_tg = have_tg_or_x(&self.http, &mint.to_string())
+                                    .await
+                                    .unwrap_or(false);
+                                add_token_info(&mut conn, &create).await?;
+                                let is_white =
+                                    white_contains(&mut conn, &create.user.to_string()).await?;
+
+                                let condition = if self.mode == Mode::SNIPTER {
+                                    white_contains(&mut conn, &create.user.to_string()).await?
+                                        && !black_contains(&mut conn, &create.user.to_string())
+                                            .await?
+                                        || have_x_or_tg
+                                } else {
+                                    white_contains(&mut conn, &create.user.to_string()).await?
+                                };
+
+                                if condition {
                                     buy_and_reason = Some(BuyAndReason {
                                         mint,
                                         reason: crate::types::Reason::WHITE,
                                         price: INIT_PRICE,
                                     });
+                                }
+
+                                // 非狙击模式下的额外操作
+                                if !self.mode.eq(&Mode::SNIPTER) && have_x_or_tg {
+                                    add_token_info(&mut conn, &create).await?;
                                 }
                             }
                         }
@@ -274,11 +337,13 @@ impl Engine2 {
         }
 
         let locked = self.now_token.read().await;
-        for (key, value) in temp_price {
+        for (key, (price, mk)) in temp_price {
             // 关注的代币价格发生变化，则发出消息
             if key.eq(&locked) {
-                let _ = self.price_channel.send(value).await;
+                let _ = self.price_channel.send(price).await;
             }
+            // 更新代币的marketcap
+            update_mk(&mut conn, &key.to_string(), mk).await?;
         }
 
         Ok(buy_and_reason)
@@ -301,7 +366,6 @@ async fn manage(
     let mut buy_recv = buy_channel.lock().await;
     let sell_recv = sell_channel.lock().await;
 
-    let start = timestamp();
     let bonding_curve = &find_bonding_curve(&res.mint);
 
     let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
@@ -314,16 +378,12 @@ async fn manage(
         config.buy_amount,
         config.slippage_bps,
         config.use_jito,
-        config.jito_tip,
+        config.tip,
         blockhash,
     );
-    let end = timestamp();
-    println!(
-        "---------------构造一笔购买交易的时间开销 {:?} ms---------------",
-        end - start
-    );
 
-    send_txn_with_retry(&jito, buy_tx, config.max_retries)
+    // 买入只尝试一次，没买入成功就直接跳过
+    send_txn_with_retry(&jito, buy_tx, 1)
         .await
         .context("发送买入交易到jito错误")?;
 
@@ -403,7 +463,9 @@ pub async fn sell_until_success(
     let mut sell_times = 2;
     let mut price_recv = price_channel.lock().await;
     let mut sell_recv = sell_channel.lock().await;
+
     let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
+    let mut slippage = config.slippage_bps;
 
     //先尝试购买一次
     let sell_tx = create_sell_transaction(
@@ -412,9 +474,9 @@ pub async fn sell_until_success(
         mint,
         &keypair,
         balance,
-        config.slippage_bps,
+        slippage,
         config.use_jito,
-        config.jito_tip,
+        config.tip,
         blockhash,
     )
     .context(format!("构造卖出 {:?} 交易失败", mint))?;
@@ -429,7 +491,7 @@ pub async fn sell_until_success(
     );
 
     // 等待sell交易完成
-    if let Ok(Some(_data)) = timeout(Duration::from_secs(24), sell_recv.recv()).await {
+    if let Ok(Some(_data)) = timeout(Duration::from_secs(20), sell_recv.recv()).await {
         info!("---------------卖出代币 {:?} 成功---------------", mint);
         return Ok(());
     }
@@ -439,24 +501,34 @@ pub async fn sell_until_success(
     );
 
     // 没卖出去，再卖
+    let token_ata = get_associated_token_address(&keypair.pubkey(), mint);
     loop {
-        if let Ok(Some(now_price)) = timeout(Duration::from_secs(4), price_recv.recv()).await {
+        let mut price_list = vec![];
+        slippage = slippage * 1.1;
+        if let Ok(_) = timeout(
+            Duration::from_secs(4),
+            price_recv.recv_many(&mut price_list, 100),
+        )
+        .await
+        {
+            let now_price = price_list.last().unwrap();
+            info!("price list {:?}", price_list);
             info!(
-                "---------------使用最新价格尝试第{:?}次卖出代币 {:?}---------------",
-                sell_times, mint
+                "---------------使用最新价格尝试第{:?}次卖出代币 {:?} 价格 {:?}---------------",
+                sell_times, mint, now_price
             );
             let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
 
             // 构造一笔交易
             let sell_tx = create_sell_transaction(
                 bonding_curve,
-                now_price,
+                *now_price,
                 mint,
                 &keypair,
                 balance,
-                config.slippage_bps,
+                slippage,
                 config.use_jito,
-                config.jito_tip,
+                config.tip,
                 blockhash,
             )
             .context(format!("构造卖出 {:?} 交易失败", mint))?;
@@ -466,7 +538,7 @@ pub async fn sell_until_success(
                 .context("发送卖出交易到jito错误")?;
             sell_times += 1;
             // 等待
-            if let Ok(Some(_data)) = timeout(Duration::from_secs(24), sell_recv.recv()).await {
+            if let Ok(Some(_data)) = timeout(Duration::from_secs(20), sell_recv.recv()).await {
                 info!("---------------卖出代币 {:?} 成功---------------", mint);
                 return Ok(());
             }
@@ -483,9 +555,9 @@ pub async fn sell_until_success(
                 mint,
                 &keypair,
                 balance,
-                config.slippage_bps,
+                slippage,
                 config.use_jito,
-                config.jito_tip,
+                config.tip,
                 blockhash,
             )
             .context(format!("构造卖出 {:?} 交易失败", mint))?;
@@ -495,11 +567,26 @@ pub async fn sell_until_success(
                 .context("发送卖出交易到jito错误")?;
             sell_times += 1;
             // 等待
-            if let Ok(Some(_data)) = timeout(Duration::from_secs(24), sell_recv.recv()).await {
+            if let Ok(Some(_data)) = timeout(Duration::from_secs(20), sell_recv.recv()).await {
                 info!("---------------卖出代币 {:?} 成功---------------", mint);
                 return Ok(());
             }
         }
         warn!("---------------再次卖出代币 {:?} 失败---------------", mint);
+        if let Ok(ui_balanace) = rpc.get_token_account_balance(&token_ata).await {
+            let balance = ui_balanace.amount.parse::<f64>()?;
+            if balance == 0.0 {
+                info!("---------------卖出代币 {:?} 成功---------------", mint);
+                return Ok(());
+            }
+        }
     }
 }
+
+/*
+
+1. 狙击 => 白名单 + 社交媒体
+
+2. 普通 => 白名单 + 价格波动&社交媒体
+
+*/

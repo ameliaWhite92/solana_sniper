@@ -1,4 +1,4 @@
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{str::FromStr, time::Duration};
 
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose, Engine};
@@ -24,16 +24,16 @@ pub fn cal_pumpfun_price(virtual_sol_reserves: u64, virtual_token_reserves: u64)
     (virtual_sol_reserves as f32 / 10f32.powi(9)) / (virtual_token_reserves as f32 / 10f32.powi(6))
 }
 
-pub fn cal_pumpfun_marketcap(virtual_sol_reserves: u64) -> u64 {
-    virtual_sol_reserves / (10u64.pow(9))
+pub fn cal_pumpfun_marketcap(price: f32) -> f32 {
+    price * 1_000_000_000_000.0
 }
 
-pub async fn have_tg_or_x(client: Client, mint: &str) -> Result<bool> {
+pub async fn have_tg_or_x(client: &Client, mint: &str) -> Result<bool> {
     let response = client
         .get(format!(
             "https://frontend-api.pump.fun/coins/{mint}?sync=false"
         ))
-        .timeout(Duration::from_millis(600))
+        .timeout(Duration::from_millis(300))
         .send()
         .await?;
 
@@ -71,6 +71,12 @@ pub async fn send_txn_with_retry(
                 }
                 None => {
                     retries += 1;
+                    if let Some(mes) = resp["message"].as_str() {
+                        if mes.contains("bundle contains an already processed transaction") {
+                            return Ok(Signature::new_unique());
+                        }
+                    }
+                    warn!("发送交易到jito未收到回应，重试");
                 }
             },
             Err(e) => {

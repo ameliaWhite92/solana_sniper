@@ -7,7 +7,7 @@ pub struct UserConfig {
     pub buy_amount: u64,
     pub slippage_bps: f64,
     pub use_jito: bool,
-    pub jito_tip: f64,
+    pub tip: f64,
     pub max_retries: u8,
     pub max_hold_time: u64,
 
@@ -21,7 +21,7 @@ impl UserConfig {
         let buy_amount = env::var("BUY_AMOUNT")?.parse::<u64>().unwrap_or_default();
         let slippage_bps = env::var("SLIPPAGE_BPS")?.parse::<f64>().unwrap_or_default();
         let use_jito = env::var("USE_JITO")?.parse::<bool>().unwrap_or_default();
-        let jito_tip = env::var("JITO_TIP")?.parse::<f64>().unwrap_or_default();
+        let tip = env::var("TIP")?.parse::<f64>().unwrap_or_default();
         let max_retries = env::var("MAX_RETRIES")?.parse::<u8>().unwrap_or(3);
         let max_hold_time = env::var("MAX_HOLD_TIME")?
             .parse::<u64>()
@@ -37,7 +37,7 @@ impl UserConfig {
             buy_amount,
             slippage_bps,
             use_jito,
-            jito_tip,
+            tip,
             max_retries,
             max_hold_time,
             decrease_sell,
@@ -55,7 +55,7 @@ impl UserConfig {
         let use_jito = env::var(format!("{prefix}_USE_JITO"))?
             .parse::<bool>()
             .unwrap_or_default();
-        let jito_tip = env::var(format!("{prefix}_JITO_TIP"))?
+        let tip = env::var(format!("{prefix}_TIP"))?
             .parse::<f64>()
             .unwrap_or_default();
         let max_retries = env::var(format!("{prefix}_MAX_RETRIES"))?
@@ -75,7 +75,7 @@ impl UserConfig {
             buy_amount,
             slippage_bps,
             use_jito,
-            jito_tip,
+            tip,
             max_retries,
             max_hold_time,
             decrease_sell,

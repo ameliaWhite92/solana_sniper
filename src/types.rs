@@ -3,8 +3,6 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use solana_sdk::{bs58, pubkey::Pubkey};
 use solana_transaction_status::{UiCompiledInstruction, UiInstruction};
 
-use crate::cache::TokenInfo;
-
 /// 鉴别符
 const PUMPFUN_CREATE_EVENT: [u8; 8] = [27, 114, 169, 77, 222, 235, 99, 118];
 const PUMPFUN_COMPLETE_EVENT: [u8; 8] = [95, 114, 97, 156, 212, 46, 152, 8];
@@ -154,4 +152,13 @@ pub struct BuyAndReason {
     pub mint: Pubkey,
     pub reason: Reason,
     pub price: f32,
+}
+
+#[tokio::test]
+async fn test() {
+    let data = "2K7nL28PxCW8ejnyCeuMpbYAmP2pnuyvkxEQgp79nsKJzbKfMq82LAVFjwFY1xYhKmuaA8H3M5xLfFnF85Xbai9s9aaCyDETZgWMQJayFp8t1HM9ihUxb1TCcsXYVsNKDqaGANFoxSEAPLvpAXJVQHTNyAMxFcgM9s3knpLcDTYtGe7Ufq3WZ9kvAGdd";
+    let data = bs58::decode(data.as_bytes()).into_vec().unwrap();
+    println!("data {:?}", data);
+    let result = TradeEvent::try_from_slice(&data[16..]).unwrap();
+    println!("result {:?}", result);
 }

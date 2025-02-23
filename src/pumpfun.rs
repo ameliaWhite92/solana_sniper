@@ -1,13 +1,12 @@
 use solana_sdk::{
     compute_budget::ComputeBudgetInstruction, hash::Hash, pubkey::Pubkey, signature::Keypair,
-    signer::Signer, system_instruction, timing::timestamp, transaction::Transaction,
+    signer::Signer, system_instruction, transaction::Transaction,
 };
 use spl_associated_token_account::{
     get_associated_token_address, get_associated_token_address_with_program_id,
     instruction::create_associated_token_account_idempotent,
 };
 use spl_token::{instruction::close_account, ui_amount_to_amount};
-use tracing::info;
 
 use crate::{constants::*, jito::get_tip_account};
 use anyhow::Result;
@@ -156,7 +155,7 @@ pub fn create_sell_transaction(
     amount_in_token: u64,
     slippage_bps: f64,
     use_jito: bool,
-    jito_tip: f64,
+    tip: f64,
     recent_block_hash: Hash,
 ) -> Result<Transaction> {
     let owner = keypair.pubkey();
@@ -166,12 +165,11 @@ pub fn create_sell_transaction(
 
     let mut ixs: Vec<Instruction> = Vec::new();
 
-    if !use_jito {
-        let modify_compute_units = ComputeBudgetInstruction::set_compute_unit_limit(*UNIT_LIMIT);
-        let add_priority_fee = ComputeBudgetInstruction::set_compute_unit_price(*UNIT_PRICE);
-        ixs.insert(0, modify_compute_units);
-        ixs.insert(1, add_priority_fee);
-    }
+    // 给70%优先费
+    let modify_compute_units = ComputeBudgetInstruction::set_compute_unit_limit(*UNIT_LIMIT);
+    let add_priority_fee = ComputeBudgetInstruction::set_compute_unit_price(*UNIT_PRICE);
+    ixs.insert(0, modify_compute_units);
+    ixs.insert(1, add_priority_fee);
 
     let token_ata = get_associated_token_address_with_program_id(&owner, mint, &spl_token::id());
 
@@ -187,7 +185,7 @@ pub fn create_sell_transaction(
 
     if use_jito {
         let tip_account = get_tip_account().unwrap();
-        let tip_lamports = ui_amount_to_amount(jito_tip, spl_token::native_mint::DECIMALS);
+        let tip_lamports = ui_amount_to_amount(tip, spl_token::native_mint::DECIMALS);
         ixs.push(system_instruction::transfer(
             &owner,
             &tip_account,
