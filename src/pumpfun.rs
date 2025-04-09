@@ -93,7 +93,7 @@ pub fn create_buy_transaction(
     amount_in_sol: u64,
     slippage_bps: f64,
     use_jito: bool,
-    jito_tip: f64,
+    tip: f64,
     recent_block_hash: Hash,
 ) -> Transaction {
     let owner = keypair.pubkey();
@@ -103,6 +103,7 @@ pub fn create_buy_transaction(
     let mut ixs: Vec<Instruction> = Vec::new();
 
     // 不使用jito才给优先费
+    // If not using jito, give priority fee
     if !use_jito {
         let modify_compute_units = ComputeBudgetInstruction::set_compute_unit_limit(*UNIT_LIMIT);
         let add_priority_fee = ComputeBudgetInstruction::set_compute_unit_price(*UNIT_PRICE);
@@ -129,7 +130,7 @@ pub fn create_buy_transaction(
 
     if use_jito {
         let tip_account = get_tip_account().unwrap();
-        let tip_lamports = ui_amount_to_amount(jito_tip, spl_token::native_mint::DECIMALS);
+        let tip_lamports = ui_amount_to_amount(tip, spl_token::native_mint::DECIMALS);
         ixs.push(system_instruction::transfer(
             &owner,
             &tip_account,
@@ -165,7 +166,6 @@ pub fn create_sell_transaction(
 
     let mut ixs: Vec<Instruction> = Vec::new();
 
-    // 给70%优先费
     let modify_compute_units = ComputeBudgetInstruction::set_compute_unit_limit(*UNIT_LIMIT);
     let add_priority_fee = ComputeBudgetInstruction::set_compute_unit_price(*UNIT_PRICE);
     ixs.insert(0, modify_compute_units);
@@ -198,7 +198,7 @@ pub fn create_sell_transaction(
         &token_ata,
         &owner,
         &owner,
-        &[], // no rent account
+        &[],
     )?);
 
     let tx = Transaction::new_signed_with_payer(

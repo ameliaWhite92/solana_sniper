@@ -3,7 +3,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 use solana_sdk::{bs58, pubkey::Pubkey};
 use solana_transaction_status::{UiCompiledInstruction, UiInstruction};
 
-/// 鉴别符
+
 const PUMPFUN_CREATE_EVENT: [u8; 8] = [27, 114, 169, 77, 222, 235, 99, 118];
 const PUMPFUN_COMPLETE_EVENT: [u8; 8] = [95, 114, 97, 156, 212, 46, 152, 8];
 const PUMPFUN_TRADE_EVENT: [u8; 8] = [189, 219, 127, 211, 78, 230, 97, 238];

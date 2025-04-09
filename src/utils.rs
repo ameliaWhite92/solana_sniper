@@ -76,18 +76,18 @@ pub async fn send_txn_with_retry(
                             return Ok(Signature::new_unique());
                         }
                     }
-                    warn!("发送交易到jito未收到回应，重试");
+                    warn!("failed to send transaction to jito, retry");
                 }
             },
             Err(e) => {
                 retries += 1;
-                warn!("尝试第 {} 次发送交易到jito失败，报错 {}，", retries + 1, e);
+                warn!("try to send transaction to jito failed, error: {}", e);
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await
     }
 
-    Err(anyhow!("发送交易 {} 次到jito失败", max_retries))
+    Err(anyhow!("failed to send transaction to jito after {} retries", max_retries))
 }
 
 pub fn find_bonding_curve(mint: &Pubkey) -> Pubkey {

@@ -2,7 +2,6 @@ use std::str::FromStr;
 
 use anyhow::{anyhow, Result};
 use rand::{rng, seq::IteratorRandom};
-use redis::aio::MultiplexedConnection;
 use solana_sdk::pubkey::Pubkey;
 use tracing::error;
 

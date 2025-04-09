@@ -41,6 +41,7 @@ pub static MARKET_CAP: Lazy<f32> = Lazy::new(|| {
 });
 
 // program相关
+// program related
 pub const SYSTEM_PROGRAM_ID: Pubkey = pubkey!("11111111111111111111111111111111");
 pub const SYSTEM_RENT_PROGRAM_ID: Pubkey = pubkey!("SysvarRent111111111111111111111111111111111");
 pub const TOKEN_PROGRAM_ID: Pubkey = pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
@@ -59,5 +60,6 @@ pub const INIT_PRICE: f32 = (INIT_SOL_REVERSES as f32 / 1e9) / (INIT_TOKEN_REVER
 pub const PUMPFUN_TOTAL_SUPPLY: u64 = 1_000_000_000_000_000;
 
 // 标量
+// scalars
 pub const MINUTES: u64 = 60 * 1000;
 pub const SECONDS: u64 = 1000;

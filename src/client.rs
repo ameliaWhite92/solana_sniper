@@ -11,14 +11,19 @@ use yellowstone_grpc_proto::{
     tonic::Status,
 };
 /// grpc需要的交易过滤map
+///  Add English annotation translation
+/// transactions filter map 
 type TransactionsFilterMap = HashMap<String, SubscribeRequestFilterTransactions>;
 /// grpc需要的区块过滤map
+/// blocks filter map
 type BlocksFilterMap = HashMap<String, SubscribeRequestFilterBlocks>;
 /// grpc需要的账户过滤map
+/// account filter map
 type AccountFilterMap = HashMap<String, SubscribeRequestFilterAccounts>;
-/// blockhash
+/// blockhash filter map
 type BlockMetaFilterMap = HashMap<String, SubscribeRequestFilterBlocksMeta>;
-/// grpc结构体，参数仅有url
+/// grpc结构体，参数仅有 url
+/// grpc structure, parameters only url
 pub struct GrpcClient {
     endpoint: String,
 }
@@ -29,12 +34,13 @@ impl GrpcClient {
     }
 
     /// 订阅区块
+    /// Subscribe block
     pub async fn subscribe_block(
         &self,
-        account_include: Vec<String>,       // 关注的地址
-        include_transactions: Option<bool>, // 是否包含所有交易
-        include_accounts: Option<bool>,     // 是否包含所有账户更新
-        include_entries: Option<bool>,      // 默认false
+        account_include: Vec<String>,       // 关注的地址, include addresses
+        include_transactions: Option<bool>, // 是否包含所有交易, whether to include all transactions
+        include_accounts: Option<bool>,     // 是否包含所有账户更新, whether to include all account updates
+        include_entries: Option<bool>,      // 默认false, default false
     ) -> Result<impl Stream<Item = Result<SubscribeUpdate, Status>>> {
         // 创建client
         let mut client = GeyserGrpcClient::build_from_shared(self.endpoint.clone())?
@@ -56,6 +62,7 @@ impl GrpcClient {
         );
 
         // 构建request
+        // build request
         let subscribe_request = SubscribeRequest {
             blocks,
             commitment: Some(CommitmentLevel::Confirmed.into()),
@@ -63,6 +70,7 @@ impl GrpcClient {
         };
 
         // 返回流
+        // return stream
         let (_, stream) = client
             .subscribe_with_request(Some(subscribe_request))
             .await?;
@@ -70,12 +78,13 @@ impl GrpcClient {
     }
 
     /// 订阅指定地址的账户信息更新
+    /// Subscribe transaction
     pub async fn subscribe_transaction(
         &self,
-        account_include: Vec<String>,  // 包含在内的地址相关交易都会收到
-        account_exclude: Vec<String>,  // 不包含这些地址的相关交易都会收到
-        account_required: Vec<String>, // 必须要包含的地址
-        commitment: CommitmentLevel,
+        account_include: Vec<String>,  // 包含在内的地址相关交易都会收到, include addresses
+        account_exclude: Vec<String>,  // 不包含这些地址的相关交易都会收到, exclude addresses
+        account_required: Vec<String>, // 必须要包含的地址, required addresses
+        commitment: CommitmentLevel,   // 确认级别, commitment level
     ) -> Result<impl Stream<Item = Result<SubscribeUpdate, Status>>> {
         // client
         let mut client = GeyserGrpcClient::build_from_shared(self.endpoint.clone())?
@@ -86,6 +95,7 @@ impl GrpcClient {
             .await?;
 
         // 过滤规则
+        // filter rules
         let mut transactions: TransactionsFilterMap = HashMap::new();
         transactions.insert(
             "client".to_string(),
@@ -110,6 +120,7 @@ impl GrpcClient {
         };
 
         // 返回流
+        // return stream
         let (_, stream) = client
             .subscribe_with_request(Some(subscribe_request))
             .await?;
@@ -130,6 +141,7 @@ impl GrpcClient {
             .connect()
             .await?;
         // 过滤规则
+        // filter rules
         let mut accounts: AccountFilterMap = HashMap::new();
         accounts.insert(
             "client".to_string(),
@@ -149,6 +161,7 @@ impl GrpcClient {
         };
 
         // 返回流
+        // return stream
         let (_, stream) = client
             .subscribe_with_request(Some(subscribe_request))
             .await?;
@@ -157,6 +170,7 @@ impl GrpcClient {
     }
 
     /// 获取最新的blockhash
+    /// Get latest blockhash
     pub async fn get_latest_blockhash(&self) -> Result<String> {
         let mut client = GeyserGrpcClient::build_from_shared(self.endpoint.clone())?
             .tls_config(ClientTlsConfig::new().with_native_roots())?

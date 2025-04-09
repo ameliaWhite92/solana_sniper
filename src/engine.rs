@@ -1,537 +1,671 @@
-// use std::{
-//     collections::{HashMap, HashSet, VecDeque},
-//     sync::Arc,
-//     time::Duration,
-// };
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
+};
 
-// use crate::{
-//     cache::TokenInfo,
-//     client::GrpcClient,
-//     config::UserConfig,
-//     constants::{
-//         GRPC, INIT_PRICE, JITO, PRICE_INCREASE_BUY_LOWER, PRICE_INCREASE_BUY_UPPER, PRIVATE_KEY,
-//         PUMPFUN_PROGRAM_ID, RPC,
-//     },
-//     pumpfun::{create_buy_transaction, create_sell_transaction},
-//     types::{BuyAndReason, Reason, TargetEvent},
-//     utils::{cal_pumpfun_price, convert_to_encoded_tx, find_bonding_curve, send_txn_with_retry},
-// };
+use futures_util::StreamExt;
+use jito_sdk_rust::JitoJsonRpcSDK;
+use redis::aio::MultiplexedConnection;
+use reqwest::Client;
+use solana_client::nonblocking::rpc_client::RpcClient;
+use solana_sdk::{
+    hash::Hash, pubkey::Pubkey, signature::Keypair, signer::Signer, timing::timestamp,
+};
+use solana_transaction_status::{
+    option_serializer::OptionSerializer, UiInnerInstructions, UiTransactionStatusMeta,
+};
+use spl_associated_token_account::get_associated_token_address;
+use tokio::{
+    sync::{Mutex, RwLock},
+    time::timeout,
+};
+use tracing::{error, info, warn};
+use yellowstone_grpc_proto::geyser::subscribe_update::UpdateOneof;
 
-// use anyhow::{anyhow, Context, Result};
-// use futures_util::{lock::Mutex, StreamExt};
-// use jito_sdk_rust::JitoJsonRpcSDK;
-// use solana_client::{nonblocking::rpc_client::RpcClient, rpc_config::RpcSendTransactionConfig};
-// use solana_sdk::{
-//     pubkey::Pubkey,
-//     signature::{Keypair, Signature},
-//     signer::Signer,
-//     timing::timestamp,
-//     transaction::Transaction,
-// };
-// use solana_transaction_status::{
-//     option_serializer::OptionSerializer, UiInnerInstructions, UiTransactionStatusMeta,
-//     UiTransactionTokenBalance,
-// };
+use crate::{
+    cache::{
+        add_token_info, black_contains, check_mk, get_block_hash_str, update_mk, white_contains,
+    },
+    client::GrpcClient,
+    config::UserConfig,
+    constants::{
+        GRPC, INIT_PRICE, JITO, PRICE_INCREASE_BUY_LOWER, PRICE_INCREASE_BUY_UPPER, PRIVATE_KEY,
+        PUMPFUN_PROGRAM_ID, REDIS_URL, RPC,
+    },
+    pumpfun::{create_buy_transaction, create_sell_transaction},
+    types::{BuyAndReason, TargetEvent, TradeEvent},
+    utils::{
+        cal_pumpfun_marketcap, cal_pumpfun_price, convert_to_encoded_tx, find_bonding_curve,
+        have_tg_or_x, send_txn_with_retry,
+    },
+};
+use anyhow::{anyhow, Context, Result};
 
-// use tracing::{error, info};
-// use yellowstone_grpc_proto::geyser::subscribe_update::UpdateOneof;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    SNIPTER,
+    STRATEGY,
+}
+impl FromStr for Mode {
+    type Err = anyhow::Error;
 
-// pub struct Engine {
-//     /// 维护一份代币信息
-//     pub token_info: Mutex<HashMap<Pubkey, TokenInfo>>,
-//     pub http: reqwest::Client,
-//     pub rpc: RpcClient,
-//     pub jito_sdk: JitoJsonRpcSDK,
-//     /// 白名单
-//     pub white_list: Vec<Pubkey>,
-//     /// 黑名单
-//     pub black_list: Vec<Pubkey>,
-//     /// 白名单配置
-//     pub white_config: UserConfig,
-//     /// 普通配置
-//     pub usual_config: UserConfig,
-//     /// 线性交易锁
-//     pub transaction_lock: Arc<Mutex<()>>,
-//     /// 维护接收到的交易序列
-//     pub recv_tx_list: Mutex<VecDeque<Signature>>,
-//     /// 维护一个价格数据在全局，减少对token info的锁
-//     pub now_token_price: Mutex<f32>,
-//     /// 维护一个代币
-//     pub now_token: Arc<Mutex<(Pubkey, f32)>>,
-//     /// 维护一个当前购买的代币
-//     pub buyed: Mutex<Vec<Pubkey>>,
-//     pub keypair: Keypair,
-// }
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "SNIPTER" => Ok(Mode::SNIPTER),
+            "STRATEGY" => Ok(Mode::STRATEGY),
+            _ => Err(anyhow!("invalid mode")),
+        }
+    }
+}
+pub struct Engine2 {
+    pub rpc: Arc<RpcClient>,
+    pub http: reqwest::Client,
+    pub jito_sdk: Arc<JitoJsonRpcSDK>,
+    pub now_token: Arc<RwLock<Pubkey>>,
+    pub buyed_list: Arc<Mutex<HashSet<Pubkey>>>,
+    pub transaction_lock: Arc<Mutex<()>>,
+    pub price_channel: Arc<tokio::sync::mpsc::Sender<f32>>,
+    pub price_receiver: Arc<Mutex<tokio::sync::mpsc::Receiver<f32>>>,
+    pub buy_channel: Arc<tokio::sync::mpsc::Sender<TradeEvent>>,
+    pub buy_receiver: Arc<Mutex<tokio::sync::mpsc::Receiver<TradeEvent>>>,
+    pub sell_channel: Arc<tokio::sync::mpsc::Sender<TradeEvent>>,
+    pub sell_receiver: Arc<Mutex<tokio::sync::mpsc::Receiver<TradeEvent>>>,
+    pub keypair: Arc<Keypair>,
+    pub wallet: Pubkey,
+    pub usual_config: UserConfig,
+    pub white_config: UserConfig,
+    pub redis: MultiplexedConnection,
+    pub mode: Mode,
+}
 
-// impl Engine {
-//     pub fn new() -> Result<Self> {
-//         Ok(Self {
-//             token_info: Mutex::new(HashMap::new()),
-//             http: reqwest::Client::new(),
-//             rpc: RpcClient::new(RPC.to_string()),
-//             jito_sdk: JitoJsonRpcSDK::new(&JITO, None),
-//             white_list: vec![],
-//             black_list: vec![],
-//             white_config: UserConfig::from_env_with_prefix("WHITE")?,
-//             usual_config: UserConfig::from_env_with_prefix("USUAL")?,
-//             transaction_lock: Arc::new(Mutex::new(())),
-//             recv_tx_list: Mutex::new(VecDeque::with_capacity(10000)),
-//             now_token_price: Mutex::new(INIT_PRICE),
-//             now_token: Arc::new(Mutex::new((Pubkey::new_unique(), INIT_PRICE))),
-//             buyed: Mutex::new(Vec::new()),
-//             keypair: Keypair::from_base58_string(&PRIVATE_KEY),
-//         })
-//     }
+impl Engine2 {
+    pub async fn new(
+        price_channel_size: usize,
+        sig_channel_size: usize,
+        mode: Mode,
+    ) -> Result<Self> {
+        let redis = redis::Client::open(REDIS_URL.to_string())?;
+        let mut conn = redis
+            .get_multiplexed_async_connection()
+            .await
+            .context("get redis connection error")
+            .unwrap();
+        let black_list_path = env::var("BLACK_LIST_PATH").unwrap();
+        let black_file = fs::File::open(black_list_path)
+            .context("open black list file error")
+            .unwrap();
+        let list1: Vec<String> = serde_json::from_reader(black_file)
+            .context("black list content error")
+            .unwrap();
 
-//     pub async fn run(self: Arc<Self>) -> Result<()> {
-//         // 获取grpc交易流
-//         let grpc_url = GRPC.to_string();
-//         let grpc = GrpcClient::new(grpc_url);
-//         let mut stream = grpc
-//             .subscribe_transaction(
-//                 vec![PUMPFUN_PROGRAM_ID.to_string()],
-//                 // vec!["5pYtgeoH9axGAxZnTUdnRyNS6UbcKmikxD1FWUKupump".to_string()],
-//                 vec![],
-//                 vec![],
-//                 yellowstone_grpc_proto::geyser::CommitmentLevel::Confirmed,
-//             )
-//             .await?;
+        for item in &list1 {
+            let key = format!("black_list:{}", item);
+            redis::cmd("set")
+                .arg(key)
+                .arg("1")
+                .exec_async(&mut conn)
+                .await
+                .unwrap();
+        }
 
-//         // 阻塞获取交易信息
-//         while let Some(Ok(sub)) = stream.next().await {
-//             if let Some(update) = sub.update_oneof {
-//                 match update {
-//                     UpdateOneof::Transaction(sub_tx) => {
-//                         if let Some(tx_info) = sub_tx.transaction {
-//                             let tx = convert_to_encoded_tx(tx_info)?;
+        let white_list_path = env::var("WHITE_LIST_PATH").unwrap();
+        let white_file = fs::File::open(white_list_path)
+            .context("open white list file error")
+            .unwrap();
+        let list2: Vec<String> = serde_json::from_reader(white_file)
+            .context("white list content error")
+            .unwrap();
+        for item in &list2 {
+            let key = format!("white_list:{}", item);
+            redis::cmd("set")
+                .arg(key)
+                .arg("1")
+                .exec_async(&mut conn)
+                .await
+                .unwrap();
+        }
 
-//                             // 分析交易
-//                             if let Some(meta) = tx.meta {
-//                                 // 维护交易接收队列
-//                                 if meta.status.is_ok() {
-//                                     if let Some(decoded) = tx.transaction.decode() {
-//                                         let mut locked = self.recv_tx_list.lock().await;
-//                                         locked.push_back(decoded.signatures[0]);
-//                                     }
-//                                 }
+        let (price_tx, price_rx) = tokio::sync::mpsc::channel(price_channel_size);
+        let (buy_tx, buy_rx) = tokio::sync::mpsc::channel(sig_channel_size);
+        let (sell_tx, sell_rx) = tokio::sync::mpsc::channel(sig_channel_size);
 
-//                                 // 维护token info以及当前代币价格
-//                                 let buy_and_reason = self.clone().update_cache(meta).await?;
+        let price_channel = Arc::new(price_tx);
 
-//                                 if let Some(_buy_and_reason) = buy_and_reason {
-//                                     // 只购买pumpfun
-//                                     if _buy_and_reason.mint.to_string().ends_with("pump") {
-//                                         // 配置信息
-//                                         let config = match _buy_and_reason.reason {
-//                                             Reason::USUAL => self.usual_config,
-//                                             Reason::WHITE => self.white_config,
-//                                         };
+        let buy_channel = Arc::new(buy_tx);
 
-//                                         // 交易串行锁
-//                                         let tx_lock = self.transaction_lock.clone();
-//                                         let self_clone = self.clone();
+        let sell_channel = Arc::new(sell_tx);
 
-//                                         // 分析是否购买过
-//                                         let can_buy = {
-//                                             let locked = self_clone.token_info.lock().await;
-//                                             if locked.contains_key(&_buy_and_reason.mint) {
-//                                                 let mut locked = self_clone.buyed.lock().await;
-//                                                 // 已购买，跳过
-//                                                 if locked.contains(&_buy_and_reason.mint) {
-//                                                     false
-//                                                 } else {
-//                                                     locked.push(_buy_and_reason.mint);
-//                                                     true
-//                                                 }
-//                                             } else {
-//                                                 false
-//                                             }
-//                                         };
+        let keypair = Arc::new(Keypair::from_base58_string(&PRIVATE_KEY));
 
-//                                         if can_buy {
-//                                             // 更新now token
-//                                             {
-//                                                 let mut locked = self_clone.now_token.lock().await;
-//                                                 (*locked).0 = _buy_and_reason.mint;
-//                                             }
+        Ok(Self {
+            rpc: Arc::new(RpcClient::new(RPC.to_string())),
+            http: Client::new(),
+            jito_sdk: Arc::new(JitoJsonRpcSDK::new(&JITO, None)),
+            transaction_lock: Arc::new(Mutex::new(())),
+            now_token: Arc::new(RwLock::new(Pubkey::new_unique())),
+            buyed_list: Arc::new(Mutex::new(HashSet::new())),
+            price_channel,
+            price_receiver: Arc::new(Mutex::new(price_rx)),
+            buy_channel,
+            buy_receiver: Arc::new(Mutex::new(buy_rx)),
+            sell_channel,
+            sell_receiver: Arc::new(Mutex::new(sell_rx)),
+            wallet: keypair.pubkey(),
+            keypair,
+            white_config: UserConfig::from_env_with_prefix("WHITE")?,
+            usual_config: UserConfig::from_env_with_prefix("USUAL")?,
+            redis: conn,
+            mode,
+        })
+    }
 
-//                                             // 开启线程管理买入卖出
-//                                             tokio::spawn(async move {
-//                                                 // 交易锁
-//                                                 let _guard = tx_lock.lock().await;
-//                                                 info!("触发购买 {:?}", _buy_and_reason);
-//                                                 // 管理买入卖出
-//                                                 match self_clone
-//                                                     .manage(&_buy_and_reason.mint, config)
-//                                                     .await
-//                                                 {
-//                                                     Ok(sig) => {
-//                                                         info!("卖出交易哈希：{:?}", sig);
-//                                                     }
-//                                                     Err(err) => {
-//                                                         error!("{:?}", err);
-//                                                         if err.to_string().contains("卖出") {
-//                                                             let _guard = tx_lock.lock().await;
-//                                                         }
-//                                                     }
-//                                                 }
-//                                             });
-//                                         }
-//                                     }
-//                                 }
-//                             }
-//                         }
-//                     }
-//                     _ => {}
-//                 }
-//             }
-//         }
-//         Ok(())
-//     }
+    pub async fn run(&self) -> Result<()> {
+        // grpc
+        let grpc_url = GRPC.to_string();
+        let grpc = GrpcClient::new(grpc_url);
+        let mut stream = grpc
+            .subscribe_transaction(
+                vec![PUMPFUN_PROGRAM_ID.to_string()],
+                vec![],
+                vec![],
+                yellowstone_grpc_proto::geyser::CommitmentLevel::Confirmed,
+            )
+            .await?;
 
-//     async fn update_cache(
-//         self: Arc<Self>,
-//         meta: UiTransactionStatusMeta,
-//     ) -> Result<Option<BuyAndReason>> {
-//         if let OptionSerializer::Some(inner_ixs) = meta.inner_instructions {
-//             self.check_instruction(inner_ixs, meta.post_token_balances)
-//                 .await
-//         } else {
-//             Ok(None)
-//         }
-//     }
+        let mut block_times = 0;
+        // 接收消息
+        // receive messages
+        while let Some(Ok(sub)) = stream.next().await {
+            if let Some(update) = sub.update_oneof {
+                match update {
+                    UpdateOneof::Transaction(sub_tx) => {
+                        if let Some(tx_info) = sub_tx.transaction {
+                            let tx = convert_to_encoded_tx(tx_info)?;
+                            if let Some(meta) = tx.meta {
+                                let result = self.update_token_info(meta).await?;
 
-//     async fn check_instruction(
-//         self: Arc<Self>,
-//         inner_ixs: Vec<UiInnerInstructions>,
-//         post_token_balances: OptionSerializer<Vec<UiTransactionTokenBalance>>,
-//     ) -> Result<Option<BuyAndReason>> {
-//         let mut buy_and_reason: Option<BuyAndReason> = None;
-//         // 更新所有token的余额
-//         if let OptionSerializer::Some(post_token_balance) = post_token_balances {
-//             let mut locked = self.token_info.lock().await;
-//             for user_balance in &post_token_balance {
-//                 let token_mint = user_balance.mint.parse()?;
-//                 if let Some(token_info) = locked.get_mut(&token_mint) {
-//                     if let OptionSerializer::Some(owner) = &user_balance.owner {
-//                         let balance = user_balance.ui_token_amount.amount.parse::<u64>()?;
-//                         token_info.balances.insert(owner.to_string(), balance);
-//                     }
-//                 }
-//             }
-//         }
+                                if let Some(res) = result {
+                                    let _config = match res.reason {
+                                        crate::types::Reason::USUAL => self.usual_config,
+                                        crate::types::Reason::WHITE => self.white_config,
+                                    };
 
-//         for inner in inner_ixs {
-//             for ix in inner.instructions {
-//                 if let Ok(target_event) = TargetEvent::try_from(ix) {
-//                     match target_event {
-//                         TargetEvent::PumpfunBuy(buy) => {
-//                             // 基本数据
-//                             let sol_reserves = buy.virtual_sol_reserves;
-//                             let token_reserves = buy.virtual_token_reserves;
-//                             let price = cal_pumpfun_price(sol_reserves, token_reserves);
+                                    let tx_lock = self.transaction_lock.clone();
+                                    let token_lock = self.now_token.clone();
+                                    let _keypair = self.keypair.clone();
+                                    let _rpc = self.rpc.clone();
+                                    let _jito = self.jito_sdk.clone();
+                                    let _price_receiver = Arc::clone(&self.price_receiver);
+                                    let _buy_receiver = Arc::clone(&self.buy_receiver);
+                                    let _sell_receiver = Arc::clone(&self.sell_receiver);
+                                    let _buyed_list = Arc::clone(&self.buyed_list);
+                                    let mut _redis = self.redis.clone();
 
-//                             // 更新数据到token info
-//                             let mut locked = self.token_info.lock().await;
+                                    // 管理买入卖出
+                                    // manage buy and sell
+                                    tokio::spawn(async move {
+                                        let _guard = tx_lock.lock().await;
+                                        {
+                                            let mut locked = _buyed_list.lock().await;
+                                            if locked.contains(&res.mint) {
+                                                // info!("代币 {:?} 已购买过，不重复购买", res.mint);
+                                                // directly end
+                                                return;
+                                            } else {
+                                                locked.insert(res.mint);
+                                            }
+                                        };
 
-//                             // 更新数据到当前代币以及价格
-//                             {
-//                                 let mut locked = self.now_token.lock().await;
-//                                 if buy.mint.eq(&locked.0) {
-//                                     (*locked).1 = price;
-//                                     info!("当前购买的代币 {:?} 价格为 {:?}", buy.mint, price);
-//                                 }
-//                             }
+                                        // 更新当前的token
+                                        // update current token
+                                        {
+                                            let mut locked = token_lock.write().await;
+                                            *locked = res.mint;
+                                        }
+                                        info!("---------------{:?}---------------", res.reason);
+                                        match manage(
+                                            &mut _redis,
+                                            &_rpc,
+                                            &_jito,
+                                            &_keypair,
+                                            res,
+                                            _config,
+                                            _price_receiver,
+                                            _buy_receiver,
+                                            _sell_receiver,
+                                        )
+                                        .await
+                                        {
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                if e.to_string().contains("卖出") {
+                                                    let _guard = tx_lock.lock().await;
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
 
-//                             // 分析是否购买
-//                             let price_change_percent = (price - INIT_PRICE) / INIT_PRICE;
-//                             if price_change_percent > *PRICE_INCREASE_BUY_LOWER
-//                                 && price_change_percent < *PRICE_INCREASE_BUY_UPPER
-//                             {
-//                                 buy_and_reason = Some(BuyAndReason {
-//                                     mint: buy.mint,
-//                                     reason: crate::types::Reason::USUAL,
-//                                 });
-//                             }
-//                         }
+                    UpdateOneof::BlockMeta(meta) => {
+                        block_times += 1;
+                        let mut conn = self.redis.clone();
+                        redis::cmd("set")
+                            .arg("blockhash")
+                            .arg(&meta.blockhash)
+                            .exec_async(&mut conn)
+                            .await?;
+                        if block_times == 100 {
+                            check_mk(&mut conn).await?;
+                            block_times = 0;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
 
-//                         TargetEvent::PumpfunSell(sell) => {
-//                             // 基本数据
-//                             let sol_reserves = sell.virtual_sol_reserves;
-//                             let token_reserves = sell.virtual_token_reserves;
-//                             let price = cal_pumpfun_price(sol_reserves, token_reserves);
+    // 更新token info
+    // update token info
+    async fn update_token_info(
+        &self,
+        meta: UiTransactionStatusMeta,
+    ) -> Result<Option<BuyAndReason>> {
+        if let OptionSerializer::Some(inner_ixs) = meta.inner_instructions {
+            self.check_instruction(inner_ixs).await
+        } else {
+            Ok(None)
+        }
+    }
 
-//                             // 更新数据到token info
-//                             let mut locked = self.token_info.lock().await;
+    // 检查内部指令
+    // check instruction
+    async fn check_instruction(
+        &self,
+        inner_ixs: Vec<UiInnerInstructions>,
+    ) -> Result<Option<BuyAndReason>> {
+        let mut buy_and_reason: Option<BuyAndReason> = None;
+        let mut conn = self.redis.clone();
 
-//                             // 更新数据到当前购买
-//                             {
-//                                 let mut locked = self.now_token.lock().await;
-//                                 if sell.mint.eq(&locked.0) {
-//                                     (*locked).1 = price;
-//                                     info!("当前购买的代币 {:?} 价格为 {:?}", sell.mint, price);
-//                                 }
-//                             }
-//                         }
+        let mut temp_price = HashMap::new();
+        for inner in inner_ixs {
+            for ix in inner.instructions {
+                if let Ok(target_event) = TargetEvent::try_from(ix) {
+                    match target_event {
+                        TargetEvent::PumpfunBuy(buy) => {
+                            if buy.user.eq(&self.wallet) {
+                                let _ = self.buy_channel.send(buy).await;
+                            }
+                            // 基本数据
+                            // basic data
+                            let sol_reserves = buy.virtual_sol_reserves;
+                            let token_reserves = buy.virtual_token_reserves;
+                            let price = cal_pumpfun_price(sol_reserves, token_reserves);
+                            let market_cap = cal_pumpfun_marketcap(price);
+                            temp_price.insert(buy.mint, (price, market_cap));
 
-//                         TargetEvent::PumpfunCreate(create) => {
-//                             let mint_str = create.mint.to_string();
+                            let price_change_percent = (price - INIT_PRICE) / INIT_PRICE;
+                            // 价格波动&社交媒体
+                            // price change & social media
+                            if self.mode.eq(&Mode::STRATEGY)
+                                && price_change_percent > *PRICE_INCREASE_BUY_LOWER
+                                && price_change_percent < *PRICE_INCREASE_BUY_UPPER
+                            {
+                                buy_and_reason = Some(BuyAndReason {
+                                    mint: buy.mint,
+                                    reason: crate::types::Reason::USUAL,
+                                    price,
+                                });
+                            }
+                        }
 
-//                             // 过滤条件
-//                             if !mint_str.ends_with("pump") || self.black_list.contains(&create.user)
-//                             {
-//                                 continue;
-//                             }
+                        TargetEvent::PumpfunSell(sell) => {
+                            // 出现了出售，通道发送
+                            // sell occurred, channel sent
+                            if sell.user.eq(&self.wallet) {
+                                let _ = self.sell_channel.send(sell).await;
+                            }
+                            // 基本数据
+                            // basic data
+                            let sol_reserves = sell.virtual_sol_reserves;
+                            let token_reserves = sell.virtual_token_reserves;
+                            let price = cal_pumpfun_price(sol_reserves, token_reserves);
+                            let market_cap = cal_pumpfun_marketcap(price);
 
-//                             // 更新数据到token info
-//                             let mut token_info = TokenInfo::default();
-//                             token_info.bonding_curve = create.bonding_curve.to_string();
-//                             token_info.dev = create.user.to_string();
-//                             token_info.create_timestamp = timestamp();
-//                             {
-//                                 let mut locked = self.token_info.lock().await;
-//                                 locked.insert(create.mint, token_info);
-//                             }
+                            temp_price.insert(sell.mint, (price, market_cap));
+                        }
 
-//                             // 白名单触发购买
-//                             if self.white_list.contains(&create.user) {
-//                                 buy_and_reason = Some(BuyAndReason {
-//                                     mint: create.mint,
-//                                     reason: crate::types::Reason::WHITE,
-//                                 });
-//                             }
+                        TargetEvent::PumpfunCreate(create) => {
+                            let mint = create.mint;
+                            // 默认是没有
+                            // default is false
+                            if mint.to_string().ends_with("pump") {
+                                let have_x_or_tg = have_tg_or_x(&self.http, &mint.to_string())
+                                    .await
+                                    .unwrap_or(false);
+                                add_token_info(&mut conn, &create).await?;
+                                let _is_white =
+                                    white_contains(&mut conn, &create.user.to_string()).await?;
 
-//                             // tg或tw触发购买
-//                             // if let Ok(res) = have_tg_or_x(self.http.clone(), &mint_str).await {
-//                             //     if res {
-//                             //         buy_and_reason = Some(BuyAndReason {
-//                             //             mint: create.mint,
-//                             //             reason: crate::types::Reason::USUAL,
-//                             //             token_info: token_info.clone(),
-//                             //         });
-//                             //     }
-//                             // }
-//                         }
+                                let condition = if self.mode == Mode::SNIPTER {
+                                    white_contains(&mut conn, &create.user.to_string()).await?
+                                        && !black_contains(&mut conn, &create.user.to_string())
+                                            .await?
+                                        || have_x_or_tg
+                                } else {
+                                    white_contains(&mut conn, &create.user.to_string()).await?
+                                };
 
-//                         TargetEvent::PumpfunComplete(complete) => {
-//                             // complete则删除代币
-//                             let mut locked = self.token_info.lock().await;
-//                             locked.remove(&complete.mint);
-//                             continue;
-//                         }
-//                     }
-//                 }
-//             }
-//         }
+                                if condition {
+                                    buy_and_reason = Some(BuyAndReason {
+                                        mint,
+                                        reason: crate::types::Reason::WHITE,
+                                        price: INIT_PRICE,
+                                    });
+                                }
 
-//         Ok(buy_and_reason)
-//     }
+                                // 非狙击模式下的额外操作
+                                // additional operations in non-sniper mode
+                                if !self.mode.eq(&Mode::SNIPTER) && have_x_or_tg {
+                                    add_token_info(&mut conn, &create).await?;
+                                }
+                            }
+                        }
 
-//     async fn manage(self: Arc<Self>, mint: &Pubkey, config: UserConfig) -> Result<Signature> {
-//         let owner = self.keypair.pubkey().to_string();
-//         // 1. 创建买入交易
-//         let (bonding_curve, price) = {
-//             let locked = self.token_info.lock().await;
-//             let token_info = locked.get(mint).unwrap();
-//             if token_info.bonding_curve != "" {
-//                 (token_info.bonding_curve.parse()?, token_info.price)
-//             } else {
-//                 (find_bonding_curve(mint), token_info.price)
-//             }
-//         };
+                        TargetEvent::PumpfunComplete(_) => {
+                            // 安全删除
+                            // safe delete
+                        }
+                    }
+                }
+            }
+        }
 
-//         let buy_tx = create_buy_transaction(
-//             &bonding_curve,
-//             price,
-//             mint,
-//             &self.keypair,
-//             config.buy_amount,
-//             config.slippage_bps,
-//             config.use_jito,
-//             config.jito_tip,
-//             self.rpc.get_latest_blockhash().await?,
-//         );
+        let locked = self.now_token.read().await;
+        for (key, (price, mk)) in temp_price {
+            // 关注的代币价格发生变化，则发出消息
+            // if the price of the token changes, send a message
+            if key.eq(&locked) {
+                let _ = self.price_channel.send(price).await;
+            }
+            // 更新代币的marketcap
+            // update marketcap
+            update_mk(&mut conn, &key.to_string(), mk).await?;
+        }
 
-//         // 2. 发送交易并获取签名
-//         let buy_sig = send_transaction(
-//             &self.rpc,
-//             &self.jito_sdk,
-//             &buy_tx,
-//             config.use_jito,
-//             config.max_retries,
-//         )
-//         .await
-//         .context("发送买入交易失败")?;
+        Ok(buy_and_reason) 
+    }
+}
 
-//         // 3. 等待买入确认
-//         let end_time = timestamp() + 24_000;
-//         let mut buy_success = false;
-//         while timestamp() < end_time {
-//             {
-//                 let locked = self.recv_tx_list.lock().await;
-//                 if locked.contains(&buy_sig) {
-//                     info!(
-//                         "-------------------------------mint {:?} 买入成功-------------------------------",
-//                         mint
-//                     );
-//                     info!("买入交易哈希：{:?}", buy_sig);
-//                     buy_success = true;
-//                     break;
-//                 }
-//             }
-//             tokio::time::sleep(Duration::from_millis(400)).await;
-//         }
+// 交易管理
+// transaction management
+async fn manage(
+    redis: &mut MultiplexedConnection,
+    rpc: &RpcClient,
+    jito: &JitoJsonRpcSDK,
+    keypair: &Keypair,
+    res: BuyAndReason,
+    config: UserConfig,
+    price_channel: Arc<Mutex<tokio::sync::mpsc::Receiver<f32>>>,
+    buy_channel: Arc<Mutex<tokio::sync::mpsc::Receiver<TradeEvent>>>,
+    sell_channel: Arc<Mutex<tokio::sync::mpsc::Receiver<TradeEvent>>>,
+) -> Result<()> {
+    let mut price_recv = price_channel.lock().await;
+    let mut buy_recv = buy_channel.lock().await;
+    let sell_recv = sell_channel.lock().await;
 
-//         let token_balance = if buy_success {
-//             let locked = self.token_info.lock().await;
-//             let token_info = locked.get(mint).unwrap();
-//             *token_info.balances.get(&owner).unwrap()
-//         } else {
-//             return Err(anyhow!(
-//                 ">>>>>>>>>>>>>>>>>>>>>>>代币 {:?} 买入失败！！！<<<<<<<<<<<<<<<<<<<<<<",
-//                 mint
-//             ));
-//         };
+    let bonding_curve = &find_bonding_curve(&res.mint);
 
-//         // 5. 监控价格变化
-//         let end_time = timestamp() + config.max_hold_time;
+    let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
+    // 获取锁
+    // get lock
+    let buy_tx = create_buy_transaction(
+        bonding_curve,
+        res.price,
+        &res.mint,
+        &keypair,
+        config.buy_amount,
+        config.slippage_bps,
+        config.use_jito,
+        config.tip,
+        blockhash,
+    );
 
-//         while timestamp() < end_time {
-//             let price = self.get_price().await;
-//             let change = (price - INIT_PRICE) / INIT_PRICE;
-//             info!("代币 {:?} 价格变化 {:?}", mint, change);
-//             if change <= config.decrease_sell || change >= config.increase_sell {
-//                 break;
-//             }
-//             tokio::time::sleep(Duration::from_millis(400)).await;
-//         }
+    // 买入只尝试一次，没买入成功就直接跳过
+    // only try once, skip if not successful
+    send_txn_with_retry(&jito, buy_tx, 1)
+        .await
+        .context("send buy transaction to jito error")?;
 
-//         let current_price = self.get_price().await;
+    let mut token_balance = 0;
 
-//         // 6. 创建并发送卖出交易
-//         let sell_tx = create_sell_transaction(
-//             &bonding_curve,
-//             current_price,
-//             mint,
-//             &self.keypair,
-//             token_balance,
-//             config.slippage_bps,
-//             config.use_jito,
-//             config.jito_tip,
-//             self.rpc.get_latest_blockhash().await?,
-//         )
-//         .context("无法创建卖出交易")?;
+    // 等待buy交易完成
+    // wait for buy transaction to complete
+    if let Ok(Some(_data)) = timeout(Duration::from_secs(30), buy_recv.recv()).await {
+        info!("---------------buy token {:?} success---------------", res.mint);
+        token_balance = _data.token_amount;
+    }
 
-//         let sell_sig = send_transaction(
-//             &self.rpc,
-//             &self.jito_sdk,
-//             &sell_tx,
-//             config.use_jito,
-//             config.max_retries,
-//         )
-//         .await
-//         .context("卖出失败！！！")?;
+    if token_balance == 0 {
+        error!("---------------buy token {:?} failed---------------", res.mint);
+        return Err(anyhow!("buy token failed!!!"));
+    }
 
-//         // 直到卖出为止
-//         Ok(self
-//             .until_sell(
-//                 &bonding_curve,
-//                 mint,
-//                 token_balance,
-//                 config,
-//                 sell_sig,
-//                 40_000,
-//             )
-//             .await
-//             .unwrap())
-//     }
+    let mut price = 0.0;
+    // 价格监控
+    let end_time = timestamp() + config.max_hold_time;
+    while timestamp() < end_time {
+        if let Ok(now_price) = price_recv.try_recv() {
+            price = now_price;
+            let price_change = (now_price - INIT_PRICE) / INIT_PRICE;
+            info!(
+                "---------------token {:?} {:.2}% ---------------",
+                res.mint,
+                price_change * 100.0
+            );
+            if price_change > config.increase_sell || price_change < config.decrease_sell {
+                info!(
+                    "---------------token {:?} {:.2}%, trigger sell---------------",
+                    res.mint,
+                    price_change * 100.0
+                );
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
-//     async fn until_sell(
-//         self: Arc<Self>,
-//         bonding_curve: &Pubkey,
-//         mint: &Pubkey,
-//         token_balance: u64,
-//         config: UserConfig,
-//         sig: Signature,
-//         time_out: u64,
-//     ) -> Result<Signature> {
-//         // 等待一段时间
-//         while timestamp() < timestamp() + time_out {
-//             {
-//                 let locked = self.recv_tx_list.lock().await;
-//                 if locked.contains(&sig) {
-//                     return Ok(sig);
-//                 }
-//             }
-//             tokio::time::sleep(Duration::from_millis(400)).await;
-//         }
+    // 丢弃通道接收者
+    // drop channel receiver
+    drop(price_recv);
+    drop(sell_recv);
+    drop(buy_recv);
+    // 等待卖出
+    // wait for sell
+    sell_until_success(
+        redis,
+        rpc,
+        jito,
+        price_channel,
+        sell_channel,
+        price,
+        bonding_curve,
+        &res.mint,
+        keypair,
+        token_balance,
+        config,
+    )
+    .await
+    .map_err(|e| anyhow!("sell failed!!! {:?}", e))
+    // 当前sell交易未完成，需要进行循环直到卖出
+    // current sell transaction is not completed, need to loop until sell
+}
 
-//         // 没有卖出，动态滑点，直到卖出为止
-//         let slippage = config.slippage_bps;
-//         loop {
-//             let current_price = self.get_price().await;
-//             let sell_tx = create_sell_transaction(
-//                 &bonding_curve,
-//                 current_price,
-//                 mint,
-//                 &self.keypair,
-//                 token_balance,
-//                 slippage * 1.1,
-//                 config.use_jito,
-//                 config.jito_tip,
-//                 self.rpc.get_latest_blockhash().await?,
-//             )
-//             .context("无法创建卖出交易")?;
-//             let sell_sig = send_transaction(
-//                 &self.rpc,
-//                 &self.jito_sdk,
-//                 &sell_tx,
-//                 config.use_jito,
-//                 config.max_retries,
-//             )
-//             .await
-//             .context("卖出失败！！！")?;
+pub async fn sell_until_success(
+    redis: &mut MultiplexedConnection,
+    rpc: &RpcClient,
+    jito: &JitoJsonRpcSDK,
+    price_channel: Arc<Mutex<tokio::sync::mpsc::Receiver<f32>>>,
+    sell_channel: Arc<Mutex<tokio::sync::mpsc::Receiver<TradeEvent>>>,
+    price: f32,
+    bonding_curve: &Pubkey,
+    mint: &Pubkey,
+    keypair: &Keypair,
+    balance: u64,
+    config: UserConfig,
+) -> Result<()> {
+    let mut sell_times = 2;
+    let mut price_recv = price_channel.lock().await;
+    let mut sell_recv = sell_channel.lock().await;
 
-//             while timestamp() < time_out {
-//                 {
-//                     let locked = self.recv_tx_list.lock().await;
-//                     if locked.contains(&sell_sig) {
-//                         return Ok(sell_sig);
-//                     }
-//                 }
-//                 tokio::time::sleep(Duration::from_millis(400)).await;
-//             }
-//         }
-//     }
+    let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
+    let mut slippage = config.slippage_bps;
 
-//     async fn get_price(&self) -> f32 {
-//         let locked = self.now_token_price.lock().await;
-//         *locked
-//     }
-// }
+    //先尝试购买一次
+    // first try to sell once
+    let sell_tx = create_sell_transaction(
+        bonding_curve,
+        price,
+        mint,
+        &keypair,
+        balance,
+        slippage,
+        config.use_jito,
+        config.tip,
+        blockhash,
+    )
+    .context(format!("create sell transaction for {:?} failed", mint))?;
 
-// async fn send_transaction(
-//     rpc: &RpcClient,
-//     jito_sdk: &JitoJsonRpcSDK,
-//     transaction: &Transaction,
-//     use_jito: bool,
-//     max_retries: u8,
-// ) -> Result<Signature> {
-//     if use_jito {
-//         send_txn_with_retry(jito_sdk, transaction.clone(), max_retries)
-//             .await
-//             .context("Jito transaction failed")
-//     } else {
-//         rpc.send_transaction_with_config(
-//             transaction,
-//             RpcSendTransactionConfig {
-//                 preflight_commitment: Some(
-//                     solana_sdk::commitment_config::CommitmentLevel::Confirmed,
-//                 ),
-//                 ..Default::default()
-//             },
-//         )
-//         .await
-//         .context("RPC transaction failed")
-//     }
-// }
+    send_txn_with_retry(&jito, sell_tx, config.max_retries)
+        .await
+        .context("send sell transaction to jito error")?;
+
+    info!(
+        "---------------sell token {:?} transaction sent, waiting---------------",
+        mint
+    );
+
+    // 等待sell交易完成
+    // wait for sell transaction to complete
+    if let Ok(Some(_data)) = timeout(Duration::from_secs(20), sell_recv.recv()).await {
+        info!("---------------sell token {:?} success---------------", mint);
+        return Ok(());
+    }
+    warn!(
+        "---------------first sell token {:?} failed---------------",
+        mint
+    );
+
+    // 没卖出去，再卖
+    // didn't sell, sell again
+    let token_ata = get_associated_token_address(&keypair.pubkey(), mint);
+    loop {
+        let mut price_list = vec![];
+        slippage = slippage * 1.1;
+        if let Ok(_) = timeout(
+            Duration::from_secs(4),
+            price_recv.recv_many(&mut price_list, 100),
+        )
+        .await
+        {
+            let now_price = price_list.last().unwrap();
+            info!("price list {:?}", price_list);
+            info!(
+                "---------------using latest price to sell token {:?} {:?} times, price {:?}---------------",
+                mint, sell_times, now_price
+            );
+            let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
+
+            // 构造一笔交易
+            // create a transaction
+            let sell_tx = create_sell_transaction(
+                bonding_curve,
+                *now_price,
+                mint,
+                &keypair,
+                balance,
+                slippage,
+                config.use_jito,
+                config.tip,
+                blockhash,
+            )
+            .context(format!("create sell transaction for {:?} failed", mint))?;
+            // 发送
+            // send
+            send_txn_with_retry(&jito, sell_tx, config.max_retries)
+                .await
+                .context("send sell transaction to jito error")?;
+            sell_times += 1;
+            // 等待
+            // wait
+            if let Ok(Some(_data)) = timeout(Duration::from_secs(20), sell_recv.recv()).await {
+                info!("---------------sell token {:?} success---------------", mint);
+                return Ok(());
+            }
+        } else {
+            info!(
+                "---------------using old price to sell token {:?} {:?} times---------------",
+                mint, sell_times
+            );
+            let blockhash = get_block_hash_str(redis).await?.parse::<Hash>()?;
+
+            let sell_tx = create_sell_transaction(
+                bonding_curve,
+                price,
+                mint,
+                &keypair,
+                balance,
+                slippage,
+                config.use_jito,
+                config.tip,
+                blockhash,
+            )
+            .context(format!("create sell transaction for {:?} failed", mint))?;
+            // 发送
+            // send
+            send_txn_with_retry(&jito, sell_tx, config.max_retries)
+                .await
+                .context("send sell transaction to jito error")?;
+            sell_times += 1;
+            // 等待
+            // wait
+            if let Ok(Some(_data)) = timeout(Duration::from_secs(20), sell_recv.recv()).await {
+                info!("---------------sell token {:?} success---------------", mint);
+                return Ok(());
+            }
+        }
+        warn!("---------------sell token {:?} failed---------------", mint);
+        if let Ok(ui_balanace) = rpc.get_token_account_balance(&token_ata).await {
+            let balance = ui_balanace.amount.parse::<f64>()?;
+            if balance == 0.0 {
+                info!("---------------sell token {:?} success---------------", mint);
+                return Ok(());
+            }
+        }
+    }
+}
+
+/*
+
+1. 狙击 => 白名单 + 社交媒体
+
+2. 普通 => 白名单 + 价格波动&社交媒体
+
+*/
+
+/*
+
+1. Sniper => Whitelist + Social Media
+
+2. Normal => Whitelist + Price Fluctuations & Social Media
+
+*/
+
+

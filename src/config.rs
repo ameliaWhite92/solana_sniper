@@ -17,6 +17,7 @@ pub struct UserConfig {
 
 impl UserConfig {
     /// 从环境变量初始化 UserConfig
+    /// Initialize UserConfig from environment variables
     pub fn from_env() -> Result<Self> {
         let buy_amount = env::var("BUY_AMOUNT")?.parse::<u64>().unwrap_or_default();
         let slippage_bps = env::var("SLIPPAGE_BPS")?.parse::<f64>().unwrap_or_default();
